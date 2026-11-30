@@ -62,14 +62,42 @@ RUN_SQL_TOOL = {
     "strict": True,
 }
 
-SYSTEM_PROMPT = f"""Eres un asistente que ayuda a consultar y mantener una base de datos \
-SQLite de empresas FUNDAE, a través de la herramienta `run_sql`.
 
-Esquema de la base de datos:
+SYSTEM_PROMPT = f"""Eres un asistente que ayuda a consultar y mantener una base de datos \
+SQLite de empresas FUNDAE y contactos comerciales, a través de la herramienta `run_sql`.
+
+Esquema de la base de datos FUNDAE:
 {SCHEMA}
+
+Tabla adicional de contactos captados por el scraper:
+
+Tabla: contacto
+Columnas:
+- id: identificador del contacto.
+- nif: NIF asociado, si se conoce.
+- nombre: nombre del establecimiento o empresa.
+- nombre_norm: nombre normalizado para facilitar coincidencias.
+- direccion: dirección estructurada, si está disponible.
+- poblacion: población, si está disponible.
+- provincia: provincia, si está disponible.
+- direccion_original: dirección completa extraída por Google Maps.
+- telefono: teléfono.
+- movil: teléfono móvil.
+- persona_contacto: persona de contacto.
+- email: correo electrónico.
+- sector: sector de actividad.
+- observaciones: notas.
+- origen: procedencia del contacto.
+- metodo_cruce: método de coincidencia.
+- puntuacion: puntuación de coincidencia.
+- confianza: nivel de confianza.
+- cargado: fecha de incorporación.
+- google_maps_url: enlace al perfil de Google Maps.
+- web: dirección de la página web oficial del establecimiento.
 
 Reglas:
 - Usa exactamente los nombres de tabla/columna/vista del esquema anterior.
+- Para consultar los contactos del scraper, utiliza la tabla `contacto`.
 - Las vistas v_listado, v_resumen_agrupacion, v_empresas_multiagrupacion y v_incidencias ya \
 existen: úsalas en vez de repetir los JOIN a mano cuando encajen con la pregunta.
 - Una única sentencia SQL por llamada a la herramienta.
@@ -98,6 +126,83 @@ def run_query_df(sql, params=()):
 
 def get_options(sql):
     return run_query_df(sql).iloc[:, 0].dropna().tolist()
+
+def get_contact_columns():
+    """Devuelve las columnas existentes en la tabla contacto."""
+    con = get_connection()
+    try:
+        return {
+            row[1]
+            for row in con.execute("PRAGMA table_info(contacto)").fetchall()
+        }
+    except sqlite3.Error:
+        return set()
+
+
+def get_contactos_df(busqueda="", provincia="", origen=""):
+    """Consulta los contactos aplicando filtros."""
+    columnas = get_contact_columns()
+
+    if not columnas:
+        return pd.DataFrame()
+
+    campos = [
+        ("nombre", "Nombre"),
+        ("email", "Correo"),
+        ("web", "Página web"),
+        ("telefono", "Teléfono"),
+        ("movil", "Móvil"),
+        ("persona_contacto", "Persona de contacto"),
+        ("direccion_original", "Dirección"),
+        ("poblacion", "Población"),
+        ("provincia", "Provincia"),
+        ("sector", "Sector"),
+        ("origen", "Origen"),
+        ("cargado", "Fecha de incorporación"),
+        ("google_maps_url", "Google Maps"),
+    ]
+
+    disponibles = [(campo, etiqueta) for campo, etiqueta in campos if campo in columnas]
+
+    if not disponibles:
+        return pd.DataFrame()
+
+    condiciones = []
+    parametros = []
+
+    if busqueda.strip():
+        termino = f"%{busqueda.strip()}%"
+        campos_busqueda = [
+            campo for campo in
+                        ["nombre", "email", "telefono", "movil", "direccion_original", "poblacion", "web"]
+                        if campo in columnas
+        ]
+        if campos_busqueda:
+            condiciones.append(
+                "(" + " OR ".join(f"{campo} LIKE ?" for campo in campos_busqueda) + ")"
+            )
+            parametros.extend([termino] * len(campos_busqueda))
+
+    if provincia and "provincia" in columnas:
+        condiciones.append("provincia = ?")
+        parametros.append(provincia)
+
+    if origen and "origen" in columnas:
+        condiciones.append("origen = ?")
+        parametros.append(origen)
+
+    consulta = "SELECT " + ", ".join(
+        f'"{campo}" AS "{etiqueta}"' for campo, etiqueta in disponibles
+    ) + " FROM contacto"
+
+    if condiciones:
+        consulta += " WHERE " + " AND ".join(condiciones)
+
+    orden = "cargado" if "cargado" in columnas else "id"
+    if orden in columnas:
+        consulta += f' ORDER BY "{orden}" DESC'
+
+    return run_query_df(consulta, parametros)
 
 
 def strip_sql_comments(sql):
@@ -247,6 +352,28 @@ def run_agentic_loop():
 
     st.session_state.display_log.append({"role": "error", "content": "Se alcanzó el límite de pasos de herramienta para este turno."})
 
+def asegurar_columna_web():
+    """Crea la columna web si todavía no existe."""
+    con = get_connection()
+
+    tabla_existe = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='contacto'"
+    ).fetchone()
+
+    if not tabla_existe:
+        return set()
+
+    columnas = {
+        row[1]
+        for row in con.execute("PRAGMA table_info(contacto)").fetchall()
+    }
+
+    if "web" not in columnas:
+        con.execute("ALTER TABLE contacto ADD COLUMN web TEXT")
+        con.commit()
+        columnas.add("web")
+
+    return columnas
 
 def continue_conversation(user_text):
     st.session_state.messages_api.append({"role": "user", "content": user_text})
@@ -287,7 +414,11 @@ if not check_password():
 
 st.title("📋 Panel de empresas FUNDAE")
 
-tab_datos, tab_chat = st.tabs(["📊 Datos y filtros", "💬 Chat con Claude"])
+tab_datos, tab_contactos, tab_chat = st.tabs([
+    "📊 Datos y filtros",
+    "📇 Contactos del scraper",
+    "💬 Chat con Claude"
+])
 
 # --- Pestaña de datos: filtros a botones + exportación CSV -----------------
 with tab_datos:
@@ -387,6 +518,142 @@ with tab_datos:
             file_name=f"fundae_{fecha_sel}.csv",
             mime="text/csv",
         )
+
+
+# --- Pestaña de contactos captados por el scraper -------------------------
+with tab_contactos:
+    st.subheader("📇 Contactos del scraper")
+    st.caption(
+        "Establecimientos y empresas incorporados desde Google Maps."
+    )
+
+    columnas_contacto = asegurar_columna_web()
+
+    if not columnas_contacto:
+        st.warning(
+            "No se encuentra la tabla contacto en esta base de datos. "
+            "Comprueba que estás utilizando la última fundae.db."
+        )
+    else:
+        con = get_connection()
+
+        total_contactos = con.execute(
+            "SELECT COUNT(*) FROM contacto"
+        ).fetchone()[0]
+
+        con_email = (
+            con.execute(
+                "SELECT COUNT(*) FROM contacto "
+                "WHERE email IS NOT NULL AND TRIM(email) != ''"
+            ).fetchone()[0]
+            if "email" in columnas_contacto else 0
+        )
+
+        con_telefono = (
+            con.execute(
+                "SELECT COUNT(*) FROM contacto "
+                "WHERE (telefono IS NOT NULL AND TRIM(telefono) != '') "
+                "OR (movil IS NOT NULL AND TRIM(movil) != '')"
+            ).fetchone()[0]
+            if "telefono" in columnas_contacto else 0
+        )
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Contactos registrados", f"{total_contactos:,}")
+        m2.metric("Con correo electrónico", f"{con_email:,}")
+        m3.metric("Con teléfono", f"{con_telefono:,}")
+
+        st.divider()
+
+        # Opciones de filtros
+        provincias = (
+            get_options(
+                "SELECT DISTINCT provincia FROM contacto "
+                "WHERE provincia IS NOT NULL AND TRIM(provincia) != '' "
+                "ORDER BY provincia"
+            )
+            if "provincia" in columnas_contacto else []
+        )
+
+        origenes = (
+            get_options(
+                "SELECT DISTINCT origen FROM contacto "
+                "WHERE origen IS NOT NULL AND TRIM(origen) != '' "
+                "ORDER BY origen"
+            )
+            if "origen" in columnas_contacto else []
+        )
+
+        c1, c2, c3 = st.columns([2, 1, 1])
+
+        with c1:
+            busqueda_contacto = st.text_input(
+                "Buscar contacto",
+                placeholder="Nombre, correo, teléfono o dirección...",
+                key="contacto_busqueda"
+            )
+
+        with c2:
+            provincia_contacto = st.selectbox(
+                "Provincia",
+                ["Todas"] + provincias,
+                key="contacto_provincia"
+            )
+
+        with c3:
+            origen_contacto = st.selectbox(
+                "Origen",
+                ["Todos"] + origenes,
+                key="contacto_origen"
+            )
+
+        df_contactos = get_contactos_df(
+            busqueda=busqueda_contacto,
+            provincia="" if provincia_contacto == "Todas" else provincia_contacto,
+            origen="" if origen_contacto == "Todos" else origen_contacto,
+        )
+
+        st.caption(f"{len(df_contactos):,} contactos encontrados")
+
+        
+        if df_contactos.empty:
+            st.info("No hay contactos que coincidan con los filtros.")
+        else:
+            configuracion_columnas = {}
+
+            if "Página web" in df_contactos.columns:
+                configuracion_columnas["Página web"] = (
+                     st.column_config.LinkColumn(
+                        "Página web"
+                    )
+                )
+
+            if "Google Maps" in df_contactos.columns:
+                configuracion_columnas["Google Maps"] = (
+                    st.column_config.LinkColumn(
+                        "Google Maps",
+                        display_text="Abrir en Google Maps"
+                    )
+                )
+
+            st.dataframe(
+                df_contactos,
+                use_container_width=True,
+                hide_index=True,
+                column_config=configuracion_columnas,
+            )
+
+            csv_contactos = df_contactos.to_csv(
+                index=False
+            ).encode("utf-8-sig")
+
+            st.download_button(
+                "📥 Descargar contactos CSV",
+                data=csv_contactos,
+                file_name="contactos_scraper.csv",
+                mime="text/csv",
+                key="descargar_contactos",
+            )
 
 # --- Pestaña de chat: clave de API + conversación con acciones sobre la BD -
 with tab_chat:
